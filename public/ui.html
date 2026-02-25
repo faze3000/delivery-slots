@@ -1,0 +1,171 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Delivery Slot Calendar</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 24px; background: #f4f7fb; color: #1f2937; }
+    .wrap { max-width: 1100px; margin: 0 auto; }
+    .card { background: #fff; border-radius: 8px; padding: 16px; margin-bottom: 16px; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+    .controls { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+    .slots { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
+    .slot { border: 1px solid #d1d5db; border-radius: 6px; padding: 8px; cursor: pointer; }
+    .slot.low { border-color: #f59e0b; }
+    .slot.full { border-color: #ef4444; background: #fee2e2; cursor: not-allowed; }
+    .slot.selected { outline: 2px solid #2563eb; }
+    .calendar-day { margin-bottom: 16px; }
+    button { background: #2563eb; color: #fff; border: none; border-radius: 6px; padding: 10px 12px; cursor: pointer; }
+    button.secondary { background: #6b7280; }
+    .status { margin-top: 10px; white-space: pre-wrap; background: #111827; color: #e5e7eb; padding: 10px; border-radius: 6px; min-height: 60px; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; }
+    input { padding: 8px; border: 1px solid #cbd5e1; border-radius: 6px; width: 100%; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Supermarket Delivery Slots</h1>
+  <div class="card">
+    <div class="controls">
+      <div><label>Customer ID</label><input id="customerId" placeholder="cust_123" /></div>
+      <div><label>Start date</label><input id="startDate" type="date" value="__TODAY__" /></div>
+      <div><label>End date</label><input id="endDate" type="date" value="__HORIZON__" /></div>
+      <div style="display:flex;align-items:end;"><button onclick="loadSlots()">Refresh Slots</button></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Selected Slot</h3>
+    <div id="selection">None</div>
+    <div class="row" style="margin-top:10px">
+      <button onclick="holdSlot()">Hold Slot (1 hour)</button>
+      <button class="secondary" onclick="cancelHold()">Cancel Hold</button>
+      <button class="secondary" onclick="modifyHold()">Modify Hold to Selected Slot</button>
+      <button onclick="checkout()">Checkout Placeholder</button>
+    </div>
+    <div style="margin-top:10px">
+      <label>Active Hold Token</label>
+      <input id="holdToken" placeholder="auto populated after hold" />
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Calendar (hourly slots)</h3>
+    <div id="calendar">Loading...</div>
+  </div>
+
+  <div class="card">
+    <h3>API Response</h3>
+    <div class="status" id="status"></div>
+  </div>
+</div>
+
+<script>
+let selectedSlot = null;
+
+function setStatus(obj) {
+  document.getElementById('status').textContent = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2);
+}
+
+async function api(path, method='GET', body=null) {
+  const res = await fetch(path, {
+    method,
+    headers: {'Content-Type':'application/json'},
+    body: body ? JSON.stringify(body) : null
+  });
+  const data = await res.json();
+  setStatus(data);
+  if (!res.ok) throw new Error(data.error || 'Request failed');
+  return data;
+}
+
+function groupByDate(slots) {
+  return slots.reduce((acc, s) => {
+    const d = s.slot_start.slice(0,10);
+    if (!acc[d]) acc[d] = [];
+    acc[d].push(s);
+    return acc;
+  }, {});
+}
+
+async function loadSlots() {
+  const start = document.getElementById('startDate').value;
+  const end = document.getElementById('endDate').value;
+  const data = await api(`/api/slots?start=${start}&end=${end}`);
+  const cal = document.getElementById('calendar');
+  cal.innerHTML = '';
+
+  const byDate = groupByDate(data.slots || []);
+  Object.keys(byDate).forEach(date => {
+    const section = document.createElement('div');
+    section.className = 'calendar-day';
+
+    const title = document.createElement('h4');
+    title.textContent = date;
+    section.appendChild(title);
+
+    const grid = document.createElement('div');
+    grid.className = 'slots';
+
+    byDate[date].forEach(slot => {
+      const available = Number(slot.available);
+      const div = document.createElement('div');
+      div.className = 'slot';
+      if (available === 0) div.classList.add('full');
+      else if (available <= 2) div.classList.add('low');
+
+      div.innerHTML = `<strong>${slot.slot_start.slice(11,16)}-${slot.slot_end.slice(11,16)}</strong><br/>Available: ${available}/${slot.capacity}`;
+      if (available > 0) {
+        div.onclick = () => {
+          document.querySelectorAll('.slot').forEach(x => x.classList.remove('selected'));
+          div.classList.add('selected');
+          selectedSlot = slot.slot_start;
+          document.getElementById('selection').textContent = selectedSlot;
+        };
+      }
+      grid.appendChild(div);
+    });
+
+    section.appendChild(grid);
+    cal.appendChild(section);
+  });
+}
+
+async function holdSlot() {
+  const customerId = document.getElementById('customerId').value;
+  if (!customerId || !selectedSlot) return setStatus('Provide customer ID and select a slot');
+  const res = await api('/api/slots/hold', 'POST', {customer_id: customerId, slot_start: selectedSlot});
+  document.getElementById('holdToken').value = res.hold_token;
+  await loadSlots();
+}
+
+async function cancelHold() {
+  const holdToken = document.getElementById('holdToken').value;
+  if (!holdToken) return setStatus('Provide hold token');
+  await api('/api/slots/cancel', 'POST', {hold_token: holdToken});
+  await loadSlots();
+}
+
+async function modifyHold() {
+  const holdToken = document.getElementById('holdToken').value;
+  if (!holdToken || !selectedSlot) return setStatus('Provide hold token and select target slot');
+  await api('/api/slots/modify', 'POST', {hold_token: holdToken, new_slot_start: selectedSlot});
+  await loadSlots();
+}
+
+async function checkout() {
+  const holdToken = document.getElementById('holdToken').value;
+  if (!holdToken) return setStatus('Provide hold token');
+  await api('/api/slots/checkout', 'POST', {
+    hold_token: holdToken,
+    order_reference: `ORDER-${Date.now()}`,
+    payment_token: 'placeholder-token',
+    billing_postcode: 'AB12CD'
+  });
+  await loadSlots();
+}
+
+loadSlots().catch(err => setStatus(err.message));
+</script>
+</body>
+</html>
