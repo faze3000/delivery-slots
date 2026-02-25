@@ -5,9 +5,25 @@ declare(strict_types=1);
 require __DIR__ . '/../src/db.php';
 
 $config = appConfig();
-$pdo = pdo();
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
+
+if ($method === 'GET' && $path === '/') {
+    header('Content-Type: text/html; charset=utf-8');
+    $today = (new DateTimeImmutable('today'))->format('Y-m-d');
+    $horizon = (new DateTimeImmutable('today +' . $config['app']['horizon_days'] . ' day'))->format('Y-m-d');
+    $html = file_get_contents(__DIR__ . '/ui.html');
+
+    if ($html === false) {
+        http_response_code(500);
+        echo 'UI template missing';
+        exit;
+    }
+
+    echo str_replace(['__TODAY__', '__HORIZON__'], [$today, $horizon], $html);
+    exit;
+}
+
 
 if ($path === '/health') {
     jsonResponse(200, ['status' => 'ok']);
@@ -18,6 +34,8 @@ if (!str_starts_with($path, '/api/')) {
     jsonResponse(404, ['error' => 'Not found']);
     exit;
 }
+
+$pdo = pdo();
 
 try {
     if ($method === 'GET' && $path === '/api/slots') {
@@ -31,7 +49,7 @@ try {
                 ds.capacity,
                 COALESCE(h.active_holds, 0) AS active_holds,
                 COALESCE(b.booked, 0) AS booked,
-                (ds.capacity - COALESCE(h.active_holds, 0) - COALESCE(b.booked, 0)) AS available
+                GREATEST(ds.capacity - COALESCE(h.active_holds, 0) - COALESCE(b.booked, 0), 0) AS available
             FROM delivery_slots ds
             LEFT JOIN (
                 SELECT slot_start, COUNT(*) AS active_holds
@@ -88,9 +106,8 @@ try {
         $holdToken = bin2hex(random_bytes(32));
         $lockTimeout = (int) $config['app']['lock_timeout_seconds'];
         $holdMinutes = (int) $config['app']['hold_minutes'];
-        $lockTaken = acquireSlotLock($pdo, $slotStart, $lockTimeout);
 
-        if (!$lockTaken) {
+        if (!acquireSlotLock($pdo, $slotStart, $lockTimeout)) {
             jsonResponse(409, ['error' => 'Slot is busy, please retry']);
             exit;
         }
@@ -101,14 +118,11 @@ try {
             $slotStmt = $pdo->prepare('SELECT capacity FROM delivery_slots WHERE slot_start = :slot_start FOR UPDATE');
             $slotStmt->execute(['slot_start' => $slotStart]);
             $slot = $slotStmt->fetch();
-
             if (!$slot) {
                 $pdo->rollBack();
                 jsonResponse(404, ['error' => 'Slot does not exist']);
                 exit;
             }
-
-            $capacity = (int) $slot['capacity'];
 
             $usageStmt = $pdo->prepare(
                 "SELECT
@@ -122,10 +136,7 @@ try {
             ]);
             $usage = $usageStmt->fetch();
 
-            $activeHolds = (int) $usage['active_holds'];
-            $booked = (int) $usage['booked'];
-
-            if (($activeHolds + $booked) >= $capacity) {
+            if (((int) $usage['active_holds'] + (int) $usage['booked']) >= (int) $slot['capacity']) {
                 $pdo->rollBack();
                 jsonResponse(409, ['error' => 'Slot is no longer available']);
                 exit;
@@ -137,7 +148,6 @@ try {
                  VALUES
                     (:hold_token, :customer_id, :slot_start, 'HELD', DATE_ADD(UTC_TIMESTAMP(), INTERVAL :hold_minutes MINUTE))"
             );
-
             $insertStmt->bindValue(':hold_token', $holdToken, PDO::PARAM_STR);
             $insertStmt->bindValue(':customer_id', $customerId, PDO::PARAM_STR);
             $insertStmt->bindValue(':slot_start', $slotStart, PDO::PARAM_STR);
@@ -149,21 +159,172 @@ try {
             $expiresAt = $expiresStmt->fetchColumn();
 
             $pdo->commit();
-
             jsonResponse(201, [
                 'hold_token' => $holdToken,
                 'slot_start' => $slotStart,
                 'expires_at' => $expiresAt,
             ]);
             exit;
-        } catch (Throwable $e) {
+        } finally {
             if ($pdo->inTransaction()) {
                 $pdo->rollBack();
             }
-
-            throw $e;
-        } finally {
             releaseSlotLock($pdo, $slotStart);
+        }
+    }
+
+    if ($method === 'POST' && $path === '/api/slots/cancel') {
+        $payload = requestJson();
+        $holdToken = (string) ($payload['hold_token'] ?? '');
+
+        if ($holdToken === '') {
+            jsonResponse(422, ['error' => 'hold_token is required']);
+            exit;
+        }
+
+        $lookup = $pdo->prepare('SELECT id, slot_start, status, expires_at FROM slot_holds WHERE hold_token = :hold_token');
+        $lookup->execute(['hold_token' => $holdToken]);
+        $hold = $lookup->fetch();
+        if (!$hold) {
+            jsonResponse(404, ['error' => 'Hold not found']);
+            exit;
+        }
+
+        $slotStart = (string) $hold['slot_start'];
+        $lockTimeout = (int) $config['app']['lock_timeout_seconds'];
+
+        if (!acquireSlotLock($pdo, $slotStart, $lockTimeout)) {
+            jsonResponse(409, ['error' => 'Slot is busy, please retry']);
+            exit;
+        }
+
+        try {
+            $pdo->beginTransaction();
+
+            $lockHold = $pdo->prepare('SELECT id, status, expires_at FROM slot_holds WHERE hold_token = :hold_token FOR UPDATE');
+            $lockHold->execute(['hold_token' => $holdToken]);
+            $row = $lockHold->fetch();
+
+            if (!$row) {
+                $pdo->rollBack();
+                jsonResponse(404, ['error' => 'Hold not found']);
+                exit;
+            }
+
+            if ($row['status'] !== 'HELD' || strtotime((string) $row['expires_at']) <= time()) {
+                $pdo->rollBack();
+                jsonResponse(409, ['error' => 'Only active HELD slots can be cancelled']);
+                exit;
+            }
+
+            $cancel = $pdo->prepare("UPDATE slot_holds SET status = 'CANCELLED', cancelled_at = UTC_TIMESTAMP() WHERE id = :id");
+            $cancel->execute(['id' => (int) $row['id']]);
+
+            $pdo->commit();
+            jsonResponse(200, ['message' => 'Hold cancelled']);
+            exit;
+        } finally {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            releaseSlotLock($pdo, $slotStart);
+        }
+    }
+
+    if ($method === 'POST' && $path === '/api/slots/modify') {
+        $payload = requestJson();
+        $holdToken = (string) ($payload['hold_token'] ?? '');
+        $newSlotStart = (string) ($payload['new_slot_start'] ?? '');
+
+        if ($holdToken === '' || $newSlotStart === '') {
+            jsonResponse(422, ['error' => 'hold_token and new_slot_start are required']);
+            exit;
+        }
+
+        $lookup = $pdo->prepare('SELECT id, slot_start, status, expires_at FROM slot_holds WHERE hold_token = :hold_token');
+        $lookup->execute(['hold_token' => $holdToken]);
+        $hold = $lookup->fetch();
+        if (!$hold) {
+            jsonResponse(404, ['error' => 'Hold not found']);
+            exit;
+        }
+
+        $oldSlotStart = (string) $hold['slot_start'];
+        if ($oldSlotStart === $newSlotStart) {
+            jsonResponse(200, ['message' => 'Hold already on this slot']);
+            exit;
+        }
+
+        $lockTimeout = (int) $config['app']['lock_timeout_seconds'];
+        $lockOrder = [$oldSlotStart, $newSlotStart];
+        sort($lockOrder);
+
+        foreach ($lockOrder as $slotLock) {
+            if (!acquireSlotLock($pdo, $slotLock, $lockTimeout)) {
+                foreach ($lockOrder as $toRelease) {
+                    releaseSlotLock($pdo, $toRelease);
+                }
+                jsonResponse(409, ['error' => 'Slots busy, please retry']);
+                exit;
+            }
+        }
+
+        try {
+            $pdo->beginTransaction();
+
+            $holdStmt = $pdo->prepare('SELECT id, status, expires_at FROM slot_holds WHERE hold_token = :hold_token FOR UPDATE');
+            $holdStmt->execute(['hold_token' => $holdToken]);
+            $activeHold = $holdStmt->fetch();
+
+            if (!$activeHold || $activeHold['status'] !== 'HELD' || strtotime((string) $activeHold['expires_at']) <= time()) {
+                $pdo->rollBack();
+                jsonResponse(409, ['error' => 'Only active HELD slots can be modified']);
+                exit;
+            }
+
+            $slotStmt = $pdo->prepare('SELECT capacity FROM delivery_slots WHERE slot_start = :slot_start FOR UPDATE');
+            $slotStmt->execute(['slot_start' => $newSlotStart]);
+            $target = $slotStmt->fetch();
+            if (!$target) {
+                $pdo->rollBack();
+                jsonResponse(404, ['error' => 'Target slot does not exist']);
+                exit;
+            }
+
+            $usageStmt = $pdo->prepare(
+                "SELECT
+                    (SELECT COUNT(*) FROM slot_holds WHERE slot_start = :slot_start_h
+                      AND status = 'HELD' AND expires_at > UTC_TIMESTAMP()) AS active_holds,
+                    (SELECT COUNT(*) FROM slot_bookings WHERE slot_start = :slot_start_b) AS booked"
+            );
+            $usageStmt->execute([
+                'slot_start_h' => $newSlotStart,
+                'slot_start_b' => $newSlotStart,
+            ]);
+            $usage = $usageStmt->fetch();
+
+            if (((int) $usage['active_holds'] + (int) $usage['booked']) >= (int) $target['capacity']) {
+                $pdo->rollBack();
+                jsonResponse(409, ['error' => 'Target slot is no longer available']);
+                exit;
+            }
+
+            $update = $pdo->prepare('UPDATE slot_holds SET slot_start = :new_slot_start WHERE hold_token = :hold_token');
+            $update->execute([
+                'new_slot_start' => $newSlotStart,
+                'hold_token' => $holdToken,
+            ]);
+
+            $pdo->commit();
+            jsonResponse(200, ['message' => 'Hold moved to new slot', 'new_slot_start' => $newSlotStart]);
+            exit;
+        } finally {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            foreach ($lockOrder as $toRelease) {
+                releaseSlotLock($pdo, $toRelease);
+            }
         }
     }
 
@@ -177,11 +338,9 @@ try {
             exit;
         }
 
-        $lockTimeout = (int) $config['app']['lock_timeout_seconds'];
-
-        $slotLookupStmt = $pdo->prepare('SELECT slot_start FROM slot_holds WHERE hold_token = :hold_token');
-        $slotLookupStmt->execute(['hold_token' => $holdToken]);
-        $slotStart = $slotLookupStmt->fetchColumn();
+        $lookup = $pdo->prepare('SELECT slot_start FROM slot_holds WHERE hold_token = :hold_token');
+        $lookup->execute(['hold_token' => $holdToken]);
+        $slotStart = $lookup->fetchColumn();
 
         if ($slotStart === false) {
             jsonResponse(404, ['error' => 'Hold not found']);
@@ -189,9 +348,9 @@ try {
         }
 
         $slotStart = (string) $slotStart;
-        $lockTaken = acquireSlotLock($pdo, $slotStart, $lockTimeout);
+        $lockTimeout = (int) $config['app']['lock_timeout_seconds'];
 
-        if (!$lockTaken) {
+        if (!acquireSlotLock($pdo, $slotStart, $lockTimeout)) {
             jsonResponse(409, ['error' => 'Slot is busy, please retry']);
             exit;
         }
@@ -208,68 +367,65 @@ try {
             $holdStmt->execute(['hold_token' => $holdToken]);
             $hold = $holdStmt->fetch();
 
-            if (!$hold) {
+            if (!$hold || $hold['status'] !== 'HELD') {
                 $pdo->rollBack();
-                jsonResponse(404, ['error' => 'Hold not found']);
+                jsonResponse(409, ['error' => 'Hold not in HELD state']);
                 exit;
             }
 
-            if ($hold['status'] !== 'HELD') {
-                $pdo->rollBack();
-                jsonResponse(409, ['error' => 'Hold is not in HELD state']);
-                exit;
-            }
-
-            $isActiveStmt = $pdo->prepare(
-                "SELECT 1
-                 FROM slot_holds
-                 WHERE id = :id
-                   AND status = 'HELD'
-                   AND expires_at > UTC_TIMESTAMP()"
-            );
-            $isActiveStmt->execute(['id' => (int) $hold['id']]);
-
-            if ($isActiveStmt->fetchColumn() === false) {
+            if (strtotime((string) $hold['expires_at']) <= time()) {
                 $expireStmt = $pdo->prepare("UPDATE slot_holds SET status = 'EXPIRED' WHERE id = :id");
                 $expireStmt->execute(['id' => (int) $hold['id']]);
                 $pdo->commit();
-
                 jsonResponse(409, ['error' => 'Hold has expired']);
                 exit;
             }
 
+            // Placeholder for downstream checkout/payment logic integration.
+            $checkoutPayload = json_encode([
+                'payment_token' => $payload['payment_token'] ?? null,
+                'billing_postcode' => $payload['billing_postcode'] ?? null,
+                'note' => 'Placeholder payload awaiting payment/order orchestration integration',
+            ], JSON_THROW_ON_ERROR);
+
             $insertBookingStmt = $pdo->prepare(
-                'INSERT INTO slot_bookings (hold_id, slot_start, order_reference) VALUES (:hold_id, :slot_start, :order_reference)'
+                'INSERT INTO slot_bookings (hold_id, slot_start, order_reference, payment_status, checkout_payload)
+                 VALUES (:hold_id, :slot_start, :order_reference, :payment_status, :checkout_payload)'
             );
             $insertBookingStmt->execute([
                 'hold_id' => (int) $hold['id'],
                 'slot_start' => (string) $hold['slot_start'],
                 'order_reference' => $orderReference,
+                'payment_status' => 'PENDING',
+                'checkout_payload' => $checkoutPayload,
             ]);
 
-            $updateHoldStmt = $pdo->prepare("UPDATE slot_holds SET status = 'CHECKED_OUT' WHERE id = :id");
+            $updateHoldStmt = $pdo->prepare("UPDATE slot_holds SET status = 'CHECKED_OUT', checked_out_at = UTC_TIMESTAMP() WHERE id = :id");
             $updateHoldStmt->execute(['id' => (int) $hold['id']]);
 
             $pdo->commit();
-
             jsonResponse(201, [
-                'message' => 'Checkout successful. Slot booked.',
+                'message' => 'Checkout accepted (placeholder). Slot reserved for order processing.',
                 'slot_start' => (string) $hold['slot_start'],
                 'order_reference' => $orderReference,
+                'payment_status' => 'PENDING',
             ]);
             exit;
-        } catch (Throwable $e) {
+        } catch (PDOException $e) {
             if ($pdo->inTransaction()) {
                 $pdo->rollBack();
             }
 
-            if ($e instanceof PDOException && (int) $e->getCode() === 23000) {
+            if ((int) $e->getCode() === 23000) {
                 jsonResponse(409, ['error' => 'Order reference or hold already booked']);
                 exit;
             }
 
             throw $e;
         } finally {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
             releaseSlotLock($pdo, $slotStart);
         }
     }

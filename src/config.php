@@ -17,7 +17,7 @@ return [
         'hold_minutes' => 60,
         'start_hour' => 7,
         'end_hour' => 21,
-        'horizon_days' => 7,
+        'horizon_days' => 28,
         'lock_timeout_seconds' => 5,
     ],
 ];
