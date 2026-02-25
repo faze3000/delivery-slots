@@ -114,6 +114,14 @@ Run every 5 minutes:
 curl -X POST http://localhost:8080/api/slots/expire
 ```
 
+
+## Deadlock and overbooking notes
+
+- Overbooking protection is enforced in the write path by per-slot advisory lock + transaction, so competing writers for the same slot are serialized.
+- Lock ordering is consistent (`acquire advisory lock -> begin transaction -> row locks`) in both hold and checkout flows to reduce deadlock risk.
+- `hold` and `checkout` return HTTP `409` with retry guidance when the slot lock cannot be acquired quickly (instead of waiting indefinitely).
+- Hold expiry is checked against `UTC_TIMESTAMP()` inside SQL to avoid app/server timezone drift.
+
 ## Next-step clarifications you may want to provide
 
 - Whether multiple holds are allowed per customer.
